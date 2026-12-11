@@ -36,6 +36,7 @@
   .st { font-size:14px; color:var(--sub); }
   .st.done { color:#237a14; }
   .st.warn { color:var(--amber); }
+  .player { width:100%; margin-top:10px; height:40px; }
   .meter { height:8px; background:#eef1f5; border-radius:4px; overflow:hidden; margin-top:8px; }
   .meter > i { display:block; height:100%; width:0; background:var(--green); transition:width .08s; }
   .bar { position:fixed; left:0; right:0; bottom:0; background:#fff; border-top:1px solid var(--line); padding:10px 14px calc(10px + env(safe-area-inset-bottom)); }
@@ -57,7 +58,7 @@
     <ol>
       <li>填一下下面的信息，点「测试麦克风」，对着手机说句话，看到绿条在动就行。</li>
       <li>每组是<b>同一句话读两遍</b>：第 1 遍按「真心」的情境说，第 2 遍按「不真心」的情境说。</li>
-      <li>点 <b>● 录</b> 开始，说完点 <b>■ 停</b>。不满意就点「重录」。录好的会自动保存在这个页面里，关掉再打开也还在。</li>
+      <li>点 <b>● 录</b> 开始，说完点 <b>■ 停</b>，下面会出现播放条，可以回听。不满意就点「重录」。手机别开静音模式，不然回听没声音。录好的会自动保存在这个页面里，关掉再打开也还在。</li>
       <li>30 条都录完后，点最下面的「打包下载」，把下载的 zip 文件发回给我（微信 / 飞书选「文件」发送）。</li>
     </ol>
   </div>
@@ -128,10 +129,10 @@ async function del(k) { const d = await db(); return new Promise(res => { const 
   el.addEventListener("change", () => localStorage.setItem("emo_" + id, el.value));
 });
 
-// ---------- 麦克风 ----------
+// ---------- 麦克风：录音时才打开，录完立刻关掉（iPhone 开着麦克风时声音会走听筒，几乎听不见） ----------
 let ctx = null, stream = null, src = null, proc = null, analyser = null;
-let recording = null; // {key, chunks, startedAt, timer}
-async function ensureMic() {
+let recording = null;
+async function openMic() {
   if (stream) return true;
   $("#err").textContent = "";
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -145,18 +146,32 @@ async function ensureMic() {
     return false;
   }
   ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
   src = ctx.createMediaStreamSource(stream);
   analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
   proc = ctx.createScriptProcessor(4096, 1, 1);
   proc.onaudioprocess = e => { if (recording) recording.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); };
   src.connect(analyser); src.connect(proc);
   const mute = ctx.createGain(); mute.gain.value = 0; proc.connect(mute); mute.connect(ctx.destination);
-  const buf = new Float32Array(analyser.fftSize);
-  (function loop() { analyser.getFloatTimeDomainData(buf); let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v)); $("#lvl").style.width = Math.min(100, m * 140) + "%"; requestAnimationFrame(loop); })();
-  $("#micst").textContent = "麦克风正常（采样率 " + ctx.sampleRate + " Hz）"; $("#micst").className = "st done";
   return true;
 }
-$("#mictest").onclick = async () => { if (await ensureMic()) await ctx.resume(); };
+function closeMic() {
+  try { if (stream) stream.getTracks().forEach(t => t.stop()); } catch (e) {}
+  try { if (ctx) ctx.close(); } catch (e) {}
+  stream = ctx = src = proc = analyser = null;
+  $("#lvl").style.width = "0%";
+}
+const lvbuf = new Float32Array(1024);
+(function loop() {
+  if (analyser) { analyser.getFloatTimeDomainData(lvbuf); let m = 0; for (const v of lvbuf) m = Math.max(m, Math.abs(v)); $("#lvl").style.width = Math.min(100, m * 140) + "%"; }
+  requestAnimationFrame(loop);
+})();
+$("#mictest").onclick = async () => {
+  if (recording || stream) return;
+  if (!(await openMic())) return;
+  $("#micst").textContent = "请说句话，看绿条动不动…（5 秒）"; $("#micst").className = "st";
+  setTimeout(() => { if (!recording) { closeMic(); $("#micst").textContent = "麦克风正常"; $("#micst").className = "st done"; } }, 5000);
+};
 
 // ---------- WAV 编码 ----------
 function toWav(chunks, sr) {
@@ -188,11 +203,10 @@ function render() {
       const sc = document.createElement("div"); sc.className = "scene"; sc.textContent = "情境：" + scene;
       const c = document.createElement("div"); c.className = "ctrl";
       const rb = document.createElement("button"); rb.className = "btn rec"; rb.textContent = "● 录";
-      const pb = document.createElement("button"); pb.className = "btn ghost"; pb.textContent = "▶ 播放"; pb.disabled = true;
+      const pb = document.createElement("audio"); pb.controls = true; pb.preload = "auto"; pb.className = "player"; pb.hidden = true;
       const st = document.createElement("span"); st.className = "st"; st.textContent = "未录";
-      c.append(rb, pb, st); t.append(tag, sc, c); g.append(t);
+      c.append(rb, st); t.append(tag, sc, c, pb); g.append(t);
       rb.onclick = () => toggle(key, rb, pb, st);
-      pb.onclick = async () => { const v = await get(key); if (v) new Audio(URL.createObjectURL(v.blob)).play(); };
       get(key).then(v => { if (v) mark(rb, pb, st, v); });
     });
     list.append(g);
@@ -200,9 +214,12 @@ function render() {
   progress();
 }
 function mark(rb, pb, st, v) {
-  rb.textContent = "↺ 重录"; rb.className = "btn ghost"; pb.disabled = false;
+  rb.textContent = "↺ 重录"; rb.className = "btn ghost";
+  if (pb.src) URL.revokeObjectURL(pb.src);
+  pb.src = URL.createObjectURL(v.blob); pb.hidden = false; pb.load();
   let msg = "✓ 已保存 " + v.dur.toFixed(1) + " 秒", cls = "st done";
-  if (v.peak < 0.03) { msg += " · 声音太小，建议离近一点重录"; cls = "st warn"; }
+  if (v.dur < 0.3) { msg = "✗ 没录到声音，请重录（检查麦克风权限）"; cls = "st warn"; }
+  else if (v.peak < 0.03) { msg += " · 声音太小，建议离近一点重录"; cls = "st warn"; }
   else if (v.peak > 0.99) { msg += " · 声音太大有破音，建议离远一点重录"; cls = "st warn"; }
   else if (v.dur < 0.8) { msg += " · 太短，确认说完整了吗"; cls = "st warn"; }
   st.textContent = msg; st.className = cls;
@@ -210,9 +227,9 @@ function mark(rb, pb, st, v) {
 async function toggle(key, rb, pb, st) {
   if (recording && recording.key !== key) return;
   if (recording) return stop();
-  if (!(await ensureMic())) return;
-  await ctx.resume();
-  document.querySelectorAll(".btn.rec, .btn.ghost").forEach(b => { if (b !== rb) b.disabled = true; });
+  document.querySelectorAll("audio").forEach(a => a.pause());
+  if (!(await openMic())) return;
+  document.querySelectorAll("button").forEach(b => { if (b !== rb) b.disabled = true; });
   recording = { key, chunks: [], rb, pb, st, t0: Date.now() };
   rb.textContent = "■ 停"; rb.className = "btn rec";
   recording.timer = setInterval(() => {
@@ -224,16 +241,11 @@ async function stop() {
   const r = recording; if (!r) return; recording = null; clearInterval(r.timer);
   await new Promise(res => setTimeout(res, 250)); // 收尾
   const v = toWav(r.chunks, ctx.sampleRate); v.at = new Date().toISOString();
+  closeMic();
   await put(r.key, v);
   document.querySelectorAll("button").forEach(b => b.disabled = false);
   mark(r.rb, r.pb, r.st, v);
-  refreshPlayButtons(); progress();
-}
-async function refreshPlayButtons() {
-  for (const t of document.querySelectorAll(".take")) {
-    const k = keys[[...document.querySelectorAll(".take")].indexOf(t)];
-    const pb = t.querySelectorAll("button")[1]; pb.disabled = !(await get(k));
-  }
+  progress();
 }
 async function progress() {
   let n = 0; for (const k of keys) if (await get(k)) n++;
